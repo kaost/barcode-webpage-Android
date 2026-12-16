@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0d6efd">
+  <title>條碼掃描器</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; }
+    body {
+      font-family: Roboto, 'Noto Sans TC', 'Segoe UI', sans-serif;
+      background: #f0f2f5; color: #222;
+      padding: calc(16px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom));
+    }
+    h1 { margin: 0 0 16px; font-size: 22px; color: #333; }
+
+    .card {
+      background: #fff; padding: 16px; border-radius: 12px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+    }
+    .label { font-weight: bold; margin-bottom: 8px; }
+    #result {
+      min-height: 120px; padding: 12px; border: 1px solid #ccc; border-radius: 8px;
+      background: #fafafa; font-size: 20px; line-height: 1.4;
+      font-family: 'Roboto Mono', Consolas, monospace;
+      word-break: break-all; white-space: pre-wrap; user-select: text;
+    }
+    #result:empty::before { content: '尚未掃描'; color: #aaa; font-family: Roboto, 'Noto Sans TC', sans-serif; }
+
+    button {
+      width: 100%; padding: 16px; margin-top: 16px; border: none; border-radius: 10px;
+      font-size: 18px; font-weight: bold; color: #fff; cursor: pointer;
+    }
+    #btn-scan { background: #0d6efd; }
+    #btn-scan:active { background: #0b5ed7; }
+
+    /* ── 掃描畫面 ── */
+    #scanner {
+      display: none; position: fixed; inset: 0; z-index: 10; background: #000;
+    }
+    #scanner.active { display: block; }
+    #video {
+      position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+    }
+    .reticle {
+      position: absolute; left: 50%; top: 45%; transform: translate(-50%, -50%);
+      width: 84vw; max-width: 480px; height: 46vw; max-height: 260px;
+      border: 3px solid #4caf50; border-radius: 12px;
+      box-shadow: 0 0 0 9999px rgba(0,0,0,0.35);   /* 框外變暗,僅作對位引導 */
+    }
+    .hint {
+      position: absolute; left: 50%; transform: translateX(-50%);
+      top: calc(20px + env(safe-area-inset-top));
+      background: rgba(0,0,0,0.6); color: #fff; padding: 8px 14px; border-radius: 8px;
+      font-size: 15px; white-space: nowrap;
+    }
+    #btn-cancel {
+      position: absolute; left: 16px; right: 16px; width: auto;
+      bottom: calc(16px + env(safe-area-inset-bottom));
+      background: #dc3545;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>條碼掃描器</h1>
+
+  <div class="card">
+    <div class="label">掃描結果</div>
+    <div id="result"></div>
+    <button id="btn-scan" type="button">📷 掃描</button>
+  </div>
+
+  <!-- 掃描畫面 -->
+  <div id="scanner" aria-hidden="true">
+    <video id="video" playsinline muted></video>
+    <div class="reticle"></div>
+    <div class="hint">將條碼置於框內</div>
+    <button id="btn-cancel" type="button">取消</button>
+  </div>
+
+  <script>
+    'use strict';
+
+    // ══════════ 可調整參數 ══════════
+    // 要辨識的格式 (BarcodeDetector 格式名稱)。只保留實際會用到的格式,速度更快、也較少誤判。
+    const FORMATS = [
+      // 1D
+      'code_128', 'code_39', 'code_93', 'codabar', 'ean_13', 'ean_8', 'itf', 'upc_a', 'upc_e',
+      // 2D
+      'qr_code', 'data_matrix', 'pdf417', 'aztec',
+    ];
+    // 相機解析度 (理想值,實際取決於手機)。越高越能辨識細小條碼,但較耗電。
+    const CAMERA_WIDTH  = 1920;
+    const CAMERA_HEIGHT = 1080;
+    // 兩次辨識之間的間隔 (毫秒)
+    const DETECT_INTERVAL_MS = 100;
+
+    // ══════════ 程式 ══════════
+    const $result  = document.getElementById('result');
+    const $scanner = document.getElementById('scanner');
+    const $video   = document.getElementById('video');
+
+    let detector = null;   // BarcodeDetector 實例 (第一次掃描時建立)
+    let stream   = null;   // 相機串流
+    let timer    = null;   // 辨識迴圈的計時器
+    let scanning = false;
+
+    document.getElementById('btn-scan').addEventListener('click', startScan);
+    document.getElementById('btn-cancel').addEventListener('click', () => history.back());
+
+    // 掃描時加入一筆瀏覽記錄,讓 Android 返回鍵等同「取消」,而不是離開網頁
+    window.addEventListener('popstate', () => { if (scanning) stopScan(); });
+
+    // 切到其他 App 或關閉螢幕時釋放相機
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && scanning) history.back();
+    });
+
+    // 檢查環境並建立辨識器;不支援時回傳錯誤訊息
+    async function getDetector() {
+      if (detector) return detector;
+      if (!window.isSecureContext) {
+        throw new Error('請以 https:// 開啟本網頁才能使用相機。');
+      }
+      if (!('BarcodeDetector' in window) || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('此瀏覽器不支援條碼辨識,請使用 Android 版 Chrome。');
+      }
+      const supported = await BarcodeDetector.getSupportedFormats();
+      const formats = FORMATS.filter(f => supported.includes(f));
+      if (!formats.length) {
+        throw new Error('此裝置不支援條碼辨識。');
+      }
+      detector = new BarcodeDetector({ formats });
+      return detector;
+    }
+
+    async function startScan() {
+      if (scanning) return;
+      try {
+        await getDetector();
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            facingMode: { ideal: 'environment' },   // 後鏡頭
+            width:  { ideal: CAMERA_WIDTH },
+            height: { ideal: CAMERA_HEIGHT },
+          },
+        });
+      } catch (err) {
+        alert(cameraErrorMessage(err));
+        return;
+      }
+
+      // 盡量開啟連續自動對焦 (裝置不支援則忽略)
+      const track = stream.getVideoTracks()[0];
+      try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) {}
+
+      scanning = true;
+      history.pushState({ scanning: true }, '');
+      $scanner.classList.add('active');
+      $video.srcObject = stream;
+      try { await $video.play(); } catch (e) {}
+      detectLoop();
+    }
+
+    async function detectLoop() {
+      if (!scanning) return;
+      try {
+        if ($video.readyState >= 2) {
+          const codes = await detector.detect($video);
+          const code = codes.find(c => c.rawValue);
+          if (code && scanning) {
+            onDetected(code.rawValue);
+            return;
+          }
+        }
+      } catch (e) { /* 單一畫面辨識失敗時略過,繼續下一張 */ }
+      if (scanning) timer = setTimeout(detectLoop, DETECT_INTERVAL_MS);
+    }
+
+    function onDetected(value) {
+      if (navigator.vibrate) navigator.vibrate(150);
+      $result.textContent = value;
+      history.back();   // 觸發 popstate → stopScan()
+    }
+
+    function stopScan() {
+      scanning = false;
+      clearTimeout(timer);
+      timer = null;
+      if (stream) stream.getTracks().forEach(t => t.stop());
+      stream = null;
+      $video.srcObject = null;
+      $scanner.classList.remove('active');
+    }
+
+    function cameraErrorMessage(err) {
+      switch (err && err.name) {
+        case 'NotAllowedError':  return '相機權限被拒絕。請在 Chrome 的網站設定中允許使用相機。';
+        case 'NotFoundError':    return '找不到可用的相機。';
+        case 'NotReadableError': return '相機正被其他程式使用中,請關閉後再試。';
+        default:                 return (err && err.message) ? err.message : String(err);
+      }
+    }
+  </script>
+</body>
+</html>
